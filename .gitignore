@@ -13,3 +13,4 @@ a2a-client/leptos/
 *.db-shm
 *.db-wal
 
+vendors/
