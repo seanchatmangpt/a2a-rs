@@ -163,6 +163,119 @@ impl FirestoreStateStore {
             object: po.object,
         }
     }
+
+    /// Retrieve all RDF triples from the `rdf_triples` Firestore collection that
+    /// belong to `graph_id`.
+    ///
+    /// Uses the Firestore REST `runQuery` API with a [`StructuredQuery`] so that
+    /// only documents whose `graphId` field matches `graph_id` are returned.
+    ///
+    /// # Authentication
+    ///
+    /// The request must carry a valid bearer token in the `Authorization` header.
+    /// Pass the token via `auth_token`.  In production this is typically obtained
+    /// from the GCP metadata server or a service-account key file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError`] on HTTP transport failures or when the response
+    /// cannot be decoded as expected Firestore JSON.
+    pub async fn get_triples(
+        &self,
+        graph_id: &str,
+        auth_token: &str,
+    ) -> Result<Vec<Triple>, WriteError> {
+        use reqwest::Client;
+        use serde_json::Value;
+
+        let url = format!(
+            "https://firestore.googleapis.com/v1/projects/{project}/databases/(default)/documents:runQuery",
+            project = self.project_id,
+        );
+
+        // Build a Firestore StructuredQuery that filters on graphId == graph_id.
+        let query_body = serde_json::json!({
+            "structuredQuery": {
+                "from": [{ "collectionId": "rdf_triples" }],
+                "where": {
+                    "fieldFilter": {
+                        "field": { "fieldPath": "graphId" },
+                        "op": "EQUAL",
+                        "value": { "stringValue": graph_id }
+                    }
+                }
+            }
+        });
+
+        let client = Client::new();
+        let response = client
+            .post(&url)
+            .bearer_auth(auth_token)
+            .json(&query_body)
+            .send()
+            .await
+            .map_err(|e| WriteError::StorageError { message: format!("Firestore HTTP request failed: {e}") })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(WriteError::StorageError {
+                message: format!("Firestore returned {status}: {body}"),
+            });
+        }
+
+        let results: Value = response
+            .json()
+            .await
+            .map_err(|e| WriteError::StorageError {
+                message: format!("Failed to decode Firestore response: {e}"),
+            })?;
+
+        // Delegate JSON parsing to the testable helper.
+        Ok(Self::parse_query_response(&results))
+    }
+
+    /// Parse a Firestore `runQuery` JSON response body into `Triple` values.
+    ///
+    /// This method is extracted from `get_triples` so that the JSON-parsing
+    /// logic can be exercised in unit tests without making real HTTP calls.
+    /// Each array element in `response` that contains a `document.fields`
+    /// object with `subject`, `predicate`, and `object` string fields is
+    /// converted to a [`Triple`].
+    pub fn parse_query_response(response: &serde_json::Value) -> Vec<Triple> {
+        let mut triples = Vec::new();
+        if let Some(arr) = response.as_array() {
+            for entry in arr {
+                if let Some(doc) = entry.get("document") {
+                    if let Some(fields) = doc.get("fields") {
+                        let subject = fields
+                            .get("subject")
+                            .and_then(|v| v.get("stringValue"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let predicate = fields
+                            .get("predicate")
+                            .and_then(|v| v.get("stringValue"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let object = fields
+                            .get("object")
+                            .and_then(|v| v.get("stringValue"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+
+                        if !subject.is_empty() && !predicate.is_empty() {
+                            triples.push(Triple { subject, predicate, object });
+                        }
+                    }
+                }
+            }
+        }
+        triples
+    }
 }
 
 /// Firestore transaction implementation for atomic writes.
@@ -478,5 +591,114 @@ mod tests {
 
         let result = tx.rollback().await;
         assert!(result.is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // T010 — get_triples / parse_query_response unit tests (mocked HTTP)
+    // ------------------------------------------------------------------
+
+    /// Verifies that a well-formed Firestore runQuery JSON response is
+    /// correctly decoded into [`Triple`] values.  The HTTP layer is bypassed
+    /// by calling `parse_query_response` directly, which is the extracted
+    /// parsing kernel used by `get_triples`.
+    #[test]
+    fn test_parse_query_response_returns_triples() {
+        let response = serde_json::json!([
+            {
+                "document": {
+                    "name": "projects/p/databases/(default)/documents/rdf_triples/doc1",
+                    "fields": {
+                        "graphId":   { "stringValue": "graph-1" },
+                        "subject":   { "stringValue": "http://example.com/s1" },
+                        "predicate": { "stringValue": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" },
+                        "object":    { "stringValue": "http://example.com/Class" }
+                    }
+                }
+            },
+            {
+                "document": {
+                    "name": "projects/p/databases/(default)/documents/rdf_triples/doc2",
+                    "fields": {
+                        "graphId":   { "stringValue": "graph-1" },
+                        "subject":   { "stringValue": "http://example.com/s2" },
+                        "predicate": { "stringValue": "http://example.com/label" },
+                        "object":    { "stringValue": "\"Hello\"" }
+                    }
+                }
+            }
+        ]);
+
+        let triples = FirestoreStateStore::parse_query_response(&response);
+
+        assert_eq!(triples.len(), 2, "expected 2 triples from mock response");
+        assert_eq!(triples[0].subject, "http://example.com/s1");
+        assert_eq!(
+            triples[0].predicate,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+        );
+        assert_eq!(triples[0].object, "http://example.com/Class");
+        assert_eq!(triples[1].subject, "http://example.com/s2");
+    }
+
+    /// Entries in the runQuery response that lack a `document` field are
+    /// metadata-only rows (e.g., query stats).  They must be silently skipped.
+    #[test]
+    fn test_parse_query_response_skips_metadata_entries() {
+        let response = serde_json::json!([
+            { "readTime": "2024-01-01T00:00:00Z" },
+            {
+                "document": {
+                    "name": "projects/p/databases/(default)/documents/rdf_triples/doc1",
+                    "fields": {
+                        "subject":   { "stringValue": "http://example.com/s" },
+                        "predicate": { "stringValue": "http://example.com/p" },
+                        "object":    { "stringValue": "http://example.com/o" }
+                    }
+                }
+            }
+        ]);
+
+        let triples = FirestoreStateStore::parse_query_response(&response);
+        assert_eq!(triples.len(), 1, "metadata-only entry must be skipped");
+    }
+
+    /// Documents missing mandatory `subject` or `predicate` fields must not
+    /// produce triples.
+    #[test]
+    fn test_parse_query_response_skips_incomplete_documents() {
+        let response = serde_json::json!([
+            {
+                "document": {
+                    "fields": {
+                        // subject absent — should be skipped
+                        "predicate": { "stringValue": "http://example.com/p" },
+                        "object":    { "stringValue": "o" }
+                    }
+                }
+            },
+            {
+                "document": {
+                    "fields": {
+                        "subject": { "stringValue": "http://example.com/s" }
+                        // predicate absent — should be skipped
+                    }
+                }
+            }
+        ]);
+
+        let triples = FirestoreStateStore::parse_query_response(&response);
+        assert!(
+            triples.is_empty(),
+            "incomplete documents must not produce triples"
+        );
+    }
+
+    /// An empty array (no documents matched the graph_id filter) must yield
+    /// an empty Vec without errors.
+    #[test]
+    fn test_parse_query_response_empty_array() {
+        let response = serde_json::json!([]);
+        let triples = FirestoreStateStore::parse_query_response(&response);
+        assert!(triples.is_empty());
     }
 }

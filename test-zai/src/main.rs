@@ -1,62 +1,94 @@
 //! Multi-provider LLM test using genai
 //!
-//! Demonstrates how to use different AI providers with automatic endpoint routing
+//! Demonstrates how to use different AI providers with automatic endpoint routing.
+//! All providers are queried concurrently (tokio::spawn + JoinSet) instead of
+//! sequentially, since each request is fully independent — this maximizes
+//! throughput: total wall time is bounded by the slowest single provider
+//! rather than the sum of all of them.
 
 use genai::Client;
 use genai::chat::{ChatMessage, ChatRequest};
+use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-	println!("🚀 Testing genai multi-provider LLM support\n");
+	println!("🚀 Testing genai multi-provider LLM support (concurrent)\n");
 
 	let client = Client::builder().build();
 
 	// Test cases demonstrating different providers
-	let test_cases = vec![
+	let test_cases: Vec<(&str, &str)> = vec![
 		// ZAI (Zhipu AI) - requires ZAI_API_KEY
 		("zai-coding::glm-4.6", "ZAI - Coding subscription model"),
-
 		// Ollama (local) - requires Ollama running locally
 		("ollama::llama3.2", "Ollama - Local Llama 3.2"),
-
 		// OpenAI - requires OPENAI_API_KEY
 		("gpt-4o-mini", "OpenAI - GPT-4o Mini"),
-
 		// Anthropic - requires ANTHROPIC_API_KEY
 		("claude-3-5-sonnet-latest", "Anthropic - Claude 3.5 Sonnet"),
-
 		// Groq - requires GROQ_API_KEY
 		("groq::llama-3.3-70b-versatile", "Groq - Llama 3.3 70B"),
 	];
 
 	let simple_prompt = "Say 'hello' in one word only.";
 
-	for (model_name, description) in test_cases {
+	// Fire all provider calls concurrently. Each task owns its own client
+	// clone (genai::Client is cheap to clone — internal Arc) and index so
+	// results can be re-sorted back into the original, stable print order
+	// after every task completes.
+	let mut set: JoinSet<(usize, &'static str, &'static str, Result<String, String>)> =
+		JoinSet::new();
+
+	for (idx, (model_name, description)) in test_cases.iter().enumerate() {
+		let client = client.clone();
+		let model_name: &'static str = model_name;
+		let description: &'static str = description;
+		set.spawn(async move {
+			let chat_req = ChatRequest::default()
+				.with_system("You are a helpful assistant.")
+				.append_message(ChatMessage::user(simple_prompt));
+
+			let outcome = match client.exec_chat(model_name, chat_req, None).await {
+				Ok(response) => {
+					let mut out = String::from("✅ Success!\n");
+					if let Some(content) = response.first_text() {
+						out.push_str(&format!("💬 Response: {}\n", content));
+					}
+					if response.usage.prompt_tokens.is_some()
+						|| response.usage.completion_tokens.is_some()
+					{
+						out.push_str(&format!(
+							"📊 Usage: prompt={} tokens, output={} tokens\n",
+							response.usage.prompt_tokens.unwrap_or(0),
+							response.usage.completion_tokens.unwrap_or(0)
+						));
+					}
+					Ok(out)
+				}
+				Err(e) => Err(e.to_string()),
+			};
+
+			(idx, model_name, description, outcome)
+		});
+	}
+
+	// Collect as they complete, then sort back to declaration order for
+	// deterministic, readable output.
+	let mut results = Vec::with_capacity(test_cases.len());
+	while let Some(joined) = set.join_next().await {
+		results.push(joined?);
+	}
+	results.sort_by_key(|(idx, ..)| *idx);
+
+	for (_, model_name, description, outcome) in results {
 		println!("\n{}", "=".repeat(60));
 		println!("📝 {}", description);
 		println!("🤖 Model: {}", model_name);
 		println!("{}", "-".repeat(60));
 
-		let chat_req = ChatRequest::default()
-			.with_system("You are a helpful assistant.")
-			.append_message(ChatMessage::user(simple_prompt));
-
-		match client.exec_chat(model_name, chat_req, None).await {
-			Ok(response) => {
-				println!("✅ Success!");
-				if let Some(content) = response.first_text() {
-					println!("💬 Response: {}", content);
-				}
-				if response.usage.prompt_tokens.is_some() || response.usage.completion_tokens.is_some() {
-					println!(
-						"📊 Usage: prompt={} tokens, output={} tokens",
-						response.usage.prompt_tokens.unwrap_or(0),
-						response.usage.completion_tokens.unwrap_or(0)
-					);
-				}
-			}
-			Err(e) => {
-				let error_str = e.to_string();
+		match outcome {
+			Ok(out) => print!("{}", out),
+			Err(error_str) => {
 				println!("❌ Error: {}", error_str);
 
 				// Provide helpful hints based on error type
@@ -81,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("\n📚 SUMMARY");
 	println!("{}", "-".repeat(60));
 	println!("✅ genai supports multiple AI providers with namespace routing");
+	println!("⚡ All {} providers queried concurrently via tokio::JoinSet", test_cases.len());
 	println!("🔑 Required environment variables:");
 	println!("   - ZAI_API_KEY       (for Zhipu AI models)");
 	println!("   - OPENAI_API_KEY    (for OpenAI models)");

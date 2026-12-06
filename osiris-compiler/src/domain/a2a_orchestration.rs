@@ -340,12 +340,39 @@ impl A2AOrchestrationTask {
     }
 
     /// Create a snapshot of the current task state.
+    ///
+    /// Progress is derived from the lifecycle position of the current state.
+    /// States are mapped to an ordinal position across the total number of
+    /// lifecycle states so that callers receive a meaningful 0-100 percentage.
     pub fn snapshot(&self) -> OrchestrationSnapshot {
+        // Ordered lifecycle stages used as "completed nodes" vs "total nodes".
+        // The index of the current state (1-based) divided by the total count
+        // gives the fractional progress, clamped to [0, 100] as u8.
+        const LIFECYCLE: &[OrchestrationTaskState] = &[
+            OrchestrationTaskState::Submitting,
+            OrchestrationTaskState::Submitted,
+            OrchestrationTaskState::Executing,
+            OrchestrationTaskState::Paused,
+            OrchestrationTaskState::Completed,
+            OrchestrationTaskState::Canceled,
+            OrchestrationTaskState::Failed,
+            OrchestrationTaskState::Unknown,
+        ];
+        let total_nodes = LIFECYCLE.len();
+        let completed_nodes = LIFECYCLE
+            .iter()
+            .position(|s| *s == self.state)
+            .map(|idx| idx + 1) // 1-based: reaching this state completes that "node"
+            .unwrap_or(0);
+        let progress = ((completed_nodes as f64 / total_nodes as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+
         OrchestrationSnapshot {
             task_id: self.id.clone(),
             state: self.state,
             message: self.status_message.clone(),
-            progress: 0, // TODO: derive from state
+            progress,
             artifacts: self.artifacts.clone(),
             timestamp: Utc::now(),
         }
@@ -465,6 +492,42 @@ mod tests {
         // Exhaust retries
         task.retry_count = 3;
         assert!(!task.can_retry());
+    }
+
+    #[test]
+    fn test_snapshot_progress_increases_with_state() {
+        let make_task = |state| {
+            let mut task = A2AOrchestrationTask::new(
+                "agent".to_string(),
+                "https://agent.local/api".to_string(),
+                "t-1".to_string(),
+                "ctx-1".to_string(),
+                OperationPayload::Compile {
+                    source: "fn main() {}".to_string(),
+                    target: "aarch64-apple-darwin".to_string(),
+                    flags: None,
+                    opt_level: 0,
+                },
+            );
+            task.state = state;
+            task
+        };
+
+        let submitting = make_task(OrchestrationTaskState::Submitting).snapshot();
+        let submitted = make_task(OrchestrationTaskState::Submitted).snapshot();
+        let executing = make_task(OrchestrationTaskState::Executing).snapshot();
+        let completed = make_task(OrchestrationTaskState::Completed).snapshot();
+
+        // Progress must increase as we move through lifecycle stages.
+        assert!(submitting.progress < submitted.progress);
+        assert!(submitted.progress < executing.progress);
+        assert!(executing.progress < completed.progress);
+        // Completed must be the furthest in the non-terminal "happy path".
+        assert!(completed.progress > 0);
+        // Progress must stay within valid percentage bounds.
+        for snap in &[&submitting, &submitted, &executing, &completed] {
+            assert!(snap.progress <= 100);
+        }
     }
 
     #[test]
